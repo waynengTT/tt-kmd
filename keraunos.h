@@ -94,6 +94,10 @@ struct keraunos_device {
 	struct mutex staging_mutex;
 
 	bool boot_group_registered;
+
+	// Set when the post-reset readiness checks fail, so init_hardware (and
+	// with it RESET_DEVICE POST_RESET) reports the failure.
+	bool reset_restore_failed;
 };
 
 #define tt_dev_to_keraunos_dev(tt_dev) container_of((tt_dev), struct keraunos_device, tt)

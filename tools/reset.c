@@ -26,7 +26,9 @@
 #include <time.h>
 
 // --- Logging Macros ---
+#ifndef NOISY
 #define NOISY 0
+#endif
 #if NOISY
 #define INFO(fmt, ...) do { fprintf(stdout, "%s:%d: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); } while (0)
 #else
@@ -49,11 +51,13 @@
 // --- Device Definitions ---
 #define BLACKHOLE_PCI_DEVICE_ID 0xb140
 #define WORMHOLE_PCI_DEVICE_ID  0x401e
+#define KERAUNOS_PCI_DEVICE_ID  0xfeed
 
 enum TtDeviceType {
     DEVICE_TYPE_UNKNOWN,
     DEVICE_TYPE_WORMHOLE,
-    DEVICE_TYPE_BLACKHOLE
+    DEVICE_TYPE_BLACKHOLE,
+    DEVICE_TYPE_KERAUNOS
 };
 
 struct tenstorrent_get_device_info {
@@ -98,6 +102,8 @@ enum TtDeviceType get_device_type(int dev_id) {
             return DEVICE_TYPE_WORMHOLE;
         case BLACKHOLE_PCI_DEVICE_ID:
             return DEVICE_TYPE_BLACKHOLE;
+        case KERAUNOS_PCI_DEVICE_ID:
+            return DEVICE_TYPE_KERAUNOS;
         default:
             return DEVICE_TYPE_UNKNOWN;
     }
@@ -191,7 +197,8 @@ int main(int argc, char *argv[]) {
     if (device_type == DEVICE_TYPE_UNKNOWN) FATAL("Unknown device type for /dev/tenstorrent/%d", initial_dev_id);
     INFO("/dev/tenstorrent/%d is of type %s.", initial_dev_id,
          device_type == DEVICE_TYPE_WORMHOLE ? "Wormhole" :
-         device_type == DEVICE_TYPE_BLACKHOLE ? "Blackhole" : "Unknown");
+         device_type == DEVICE_TYPE_BLACKHOLE ? "Blackhole" :
+         device_type == DEVICE_TYPE_KERAUNOS ? "Keraunos" : "Unknown");
 
     int fd = open(dev_path, O_RDWR | O_APPEND);
     if (fd < 0) FATAL("Could not open device %s: %s", dev_path, strerror(errno));

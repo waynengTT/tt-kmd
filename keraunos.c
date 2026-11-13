@@ -14,6 +14,9 @@
 
 #include "keraunos.h"
 #include "module.h"
+#include "pcie.h"
+#include "ioctl.h"
+#include "enumerate.h"
 
 // --- TLBAppIn0 (BAR0) geometry ----------------------------------------------
 // 256 entries, each a 16MB window: BAR0 offset = (entry << 24) | within.
@@ -336,8 +339,10 @@ static bool keraunos_init(struct tenstorrent_device *tt_dev)
 
 static bool keraunos_init_hardware(struct tenstorrent_device *tt_dev)
 {
+	struct keraunos_device *kd = tt_dev_to_keraunos_dev(tt_dev);
+
 	dev_info(&tt_dev->pdev->dev, "Keraunos init_hardware (stub)\n");
-	return true;
+	return !kd->reset_restore_failed;
 }
 
 // --- SMC host-visible boot state --------------------------------------------
@@ -610,9 +615,186 @@ static void keraunos_cleanup_telemetry(struct tenstorrent_device *tt_dev)
 	}
 }
 
+// pci_save_state() (enumerate.c, and again after each restore) already captures
+// what an FLR clears: BARs, command, MSI-X and the PCIe capability control
+// registers. Keraunos has no extra device-side state for the host to save yet;
+// the SMC owns the PCIe tile TLB and iATU setup, which an FLR does not clear.
 static void keraunos_save_reset_state(struct tenstorrent_device *tt_dev)
 {
-	dev_info(&tt_dev->pdev->dev, "Keraunos save_reset_state (stub)\n");
+}
+
+// Poll config space until the function answers again after a reset. A read of
+// all-ones means no completion (the function is not accessible), not data.
+static bool keraunos_wait_config_ready(struct pci_dev *pdev, unsigned int timeout_ms)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
+	u32 id;
+
+	do {
+		if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) == PCIBIOS_SUCCESSFUL &&
+		    id != 0xffffffff && (id & 0xffff) == PCI_VENDOR_ID_TENSTORRENT)
+			return true;
+		msleep(10);
+	} while (time_before(jiffies, end));
+
+	dev_err(&pdev->dev, "Keraunos: config space not accessible after reset (id 0x%08x)\n", id);
+	return false;
+}
+
+// Read a 64-bit memory BAR's address from config space.
+static u64 keraunos_cfg_bar64(struct pci_dev *pdev, int bar)
+{
+	u32 lo, hi;
+
+	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0 + bar * 4, &lo);
+	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0 + bar * 4 + 4, &hi);
+	return ((u64)hi << 32) | (lo & PCI_BASE_ADDRESS_MEM_MASK);
+}
+
+static void keraunos_log_cfg(struct pci_dev *pdev, const char *when)
+{
+	u16 cmd, msix = 0;
+
+	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+	if (pdev->msix_cap)
+		pci_read_config_word(pdev, pdev->msix_cap + PCI_MSIX_FLAGS, &msix);
+	dev_info(&pdev->dev, "Keraunos %s: COMMAND 0x%04x BAR0 0x%llx BAR2 0x%llx MSI-X ctrl 0x%04x\n",
+		 when, cmd, keraunos_cfg_bar64(pdev, 0), keraunos_cfg_bar64(pdev, 2), msix);
+}
+
+// Runs after pci_restore_state() in RESTORE_STATE / POST_RESET. Before any
+// MMIO, confirm config space answers, memory decode is back on, and BAR0/BAR2
+// hold the addresses the kernel assigned. Then read the SMC boot state through
+// BAR2 (KLA); an all-ones result means the BAR is still not accessible.
+static void keraunos_restore_reset_state(struct tenstorrent_device *tt_dev)
+{
+	struct keraunos_device *kd = tt_dev_to_keraunos_dev(tt_dev);
+	struct pci_dev *pdev = tt_dev->pdev;
+	u16 cmd;
+	u32 word;
+	int r;
+
+	kd->reset_restore_failed = true;
+	dev_info(&pdev->dev, "Keraunos restore: pci_restore_state done, checking function\n");
+
+	if (!keraunos_wait_config_ready(pdev, 1000))
+		return;
+
+	keraunos_log_cfg(pdev, "restore");
+	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+	if (!(cmd & PCI_COMMAND_MEMORY)) {
+		dev_err(&pdev->dev, "Keraunos restore: memory decode still off (COMMAND 0x%04x)\n", cmd);
+		return;
+	}
+	if (keraunos_cfg_bar64(pdev, 0) != pci_resource_start(pdev, 0) ||
+	    keraunos_cfg_bar64(pdev, 2) != pci_resource_start(pdev, 2)) {
+		dev_err(&pdev->dev, "Keraunos restore: BARs not restored (want BAR0 %pa BAR2 %pa)\n",
+			&pdev->resource[0].start, &pdev->resource[2].start);
+		return;
+	}
+
+	dev_info(&pdev->dev, "Keraunos restore: config OK, reading SMC boot state over BAR2\n");
+	r = keraunos_read_boot_state(kd, &word);
+	if (r) {
+		dev_err(&pdev->dev, "Keraunos restore: SMC boot state read failed: %d\n", r);
+		return;
+	}
+	if (word == 0xffffffff) {
+		dev_err(&pdev->dev, "Keraunos restore: BAR2 read returned all-ones (not accessible)\n");
+		return;
+	}
+
+	kd->reset_restore_failed = false;
+	dev_info(&pdev->dev, "Keraunos: post-reset SMC boot state 0x%08x\n", word);
+}
+
+// In-place reset. Same contract as blackhole_reset(): set the reset marker
+// (PCI_COMMAND parity bit), trigger the reset, and leave restore to
+// TENSTORRENT_RESET_DEVICE_POST_RESET, which checks the marker cleared and
+// restores the saved config space. On Keraunos the ASIC_RESET mechanism is a
+// PCIe Function Level Reset of the endpoint; ASIC_DMC_RESET (an SMC-driven
+// chip reset) is not implemented yet.
+//
+// After the FLR, check the function answers config reads and that a config
+// write lands (write BAR2 back and read it). If writes don't stick, POST_RESET's
+// pci_restore_state() could not re-enable the BARs, and its MSI-X table restore
+// would then do MMIO into an unmapped BAR, so fail here instead.
+static bool keraunos_reset(struct tenstorrent_device *tt_dev, u32 reset_flag)
+{
+	struct pci_dev *pdev = tt_dev->pdev;
+	u64 want = pci_resource_start(pdev, 2);
+	u32 lo, hi;
+	int r;
+
+	if (reset_flag != TENSTORRENT_RESET_DEVICE_ASIC_RESET)
+		return false;
+
+	if (pcie_reset_flr(pdev, PCI_RESET_PROBE)) {
+		dev_err(&pdev->dev, "Keraunos: device does not support FLR\n");
+		return false;
+	}
+
+	keraunos_log_cfg(pdev, "pre-FLR");
+	set_reset_marker(pdev);
+	dev_info(&pdev->dev, "Keraunos: starting FLR\n");
+	r = pcie_flr(pdev);
+	if (r) {
+		dev_err(&pdev->dev, "Keraunos: FLR failed: %d\n", r);
+		return false;
+	}
+	dev_info(&pdev->dev, "Keraunos: FLR complete\n");
+
+	if (!keraunos_wait_config_ready(pdev, 1000))
+		return false;
+	keraunos_log_cfg(pdev, "post-FLR");
+
+	// pcie_flr() returns only after the function has finished its reset, so
+	// completion is known here. A compliant FLR has already cleared COMMAND
+	// (and the marker with it); the Keraunos VDK endpoint model leaves COMMAND
+	// and the BARs untouched, so clear the marker explicitly for POST_RESET
+	// and userspace (tools/reset.c) to see the reset as done.
+	{
+		u16 cmd;
+
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		if (cmd & PCI_COMMAND_PARITY) {
+			dev_warn(&pdev->dev, "Keraunos: FLR left COMMAND 0x%04x (not reset); clearing reset marker\n", cmd);
+			pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_PARITY);
+		}
+	}
+
+	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_2, &lo);
+	pci_write_config_dword(pdev, PCI_BASE_ADDRESS_2, (lo & ~PCI_BASE_ADDRESS_MEM_MASK) | lower_32_bits(want));
+	pci_write_config_dword(pdev, PCI_BASE_ADDRESS_3, upper_32_bits(want));
+	if (keraunos_cfg_bar64(pdev, 2) != want) {
+		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_2, &lo);
+		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_3, &hi);
+		dev_err(&pdev->dev, "Keraunos: post-FLR config write did not stick (BAR2 wrote 0x%llx, reads 0x%08x%08x)\n",
+			want, hi, lo);
+		return false;
+	}
+	dev_info(&pdev->dev, "Keraunos: post-FLR config writes OK\n");
+
+	// Probe BAR2 MMIO with decode briefly on: pci_restore_state()'s MSI-X
+	// table restore (BAR2) is the first MMIO POST_RESET does. All-ones means
+	// the access got no completion.
+	{
+		struct keraunos_device *kd = tt_dev_to_keraunos_dev(tt_dev);
+		u16 cmd;
+		u32 v;
+
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		pci_write_config_word(pdev, PCI_COMMAND, cmd | PCI_COMMAND_MEMORY);
+		dev_info(&pdev->dev, "Keraunos: post-FLR BAR2 MMIO probe\n");
+		v = ioread32(kd->bar2);
+		pci_write_config_word(pdev, PCI_COMMAND, cmd);
+		dev_info(&pdev->dev, "Keraunos: post-FLR BAR2[0] = 0x%08x\n", v);
+		if (v == 0xffffffff) {
+			dev_err(&pdev->dev, "Keraunos: BAR2 not accessible after FLR\n");
+			return false;
+		}
+	}
+	return true;
 }
 
 static void keraunos_cleanup_hardware(struct tenstorrent_device *tt_dev)
@@ -655,6 +837,8 @@ struct tenstorrent_device_class keraunos_class = {
 	.init_device = keraunos_init,
 	.init_hardware = keraunos_init_hardware,
 	.save_reset_state = keraunos_save_reset_state,
+	.restore_reset_state = keraunos_restore_reset_state,
+	.reset = keraunos_reset,
 	.cleanup_hardware = keraunos_cleanup_hardware,
 	.cleanup_device = keraunos_cleanup,
 	.set_power_state = keraunos_set_power_state,
