@@ -47,6 +47,7 @@ struct tenstorrent_device {
 	unsigned int ordinal;
 	bool dma_capable;
 	bool interrupt_enabled;
+	unsigned int irq_vectors; // IRQs requested by tenstorrent_enable_interrupts
 
 	struct mutex chardev_mutex;
 	bool chardev_excl_held;	// An O_EXCL fd is currently open
@@ -128,6 +129,9 @@ struct tenstorrent_device_class {
 	// Optional MSI handler invoked from the driver's IRQ handler. May be NULL for devices
 	// with no interrupt handling.
 	void (*interrupt)(struct tenstorrent_device *ttdev);
+	// Optional: number of MSI-X vectors to allocate (default 1). Above 1,
+	// the driver allocates exactly that many MSI-X vectors with one IRQ each.
+	unsigned int (*irq_vectors)(struct tenstorrent_device *ttdev);
 	// Reset-safe scalar NOC transfers. width is one of 1, 2, 4, 8.
 	// Return 0 on success or a negative errno.
 	int (*noc_read)(struct tenstorrent_device *ttdev, u32 x, u32 y, u64 addr, void *value, u32 width, int noc);

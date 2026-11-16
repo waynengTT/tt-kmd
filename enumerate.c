@@ -387,6 +387,7 @@ static int tenstorrent_pci_probe(struct pci_dev *dev, const struct pci_device_id
 		device_class->init_telemetry(tt_dev);
 
 	debugfs_create_file("mappings", 0444, tt_dev->debugfs_root, tt_dev, &mappings_fops);
+	tenstorrent_interrupt_debugfs_init(tt_dev);
 
 	// Set initial low-power state via aggregation logic.
 	if (power_policy)

@@ -4,6 +4,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/delay.h>
+#include <linux/module.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
 #include <linux/pci.h>
@@ -17,6 +18,14 @@
 #include "pcie.h"
 #include "ioctl.h"
 #include "enumerate.h"
+#include "interrupt.h"
+
+// Test/debug only: MSI-X vectors to allocate on Keraunos. 1 (the default) is
+// the same single vector as every other device class. Up to 16 gives one IRQ
+// per vector, counted per vector in /proc/interrupts.
+static uint keraunos_msix_vectors = 1;
+module_param(keraunos_msix_vectors, uint, 0444);
+MODULE_PARM_DESC(keraunos_msix_vectors, "Keraunos only, test/debug: MSI-X vectors to allocate, 1-16 (default 1).");
 
 // --- TLBAppIn0 (BAR0) geometry ----------------------------------------------
 // 256 entries, each a 16MB window: BAR0 offset = (entry << 24) | within.
@@ -840,6 +849,11 @@ static int keraunos_set_power_state(struct tenstorrent_device *tt_dev,
 	return 0;
 }
 
+static unsigned int keraunos_irq_vectors(struct tenstorrent_device *tt_dev)
+{
+	return clamp(keraunos_msix_vectors, 1u, (unsigned int)TT_MAX_IRQ_VECTORS);
+}
+
 struct tenstorrent_device_class keraunos_class = {
 	.name = "Keraunos",
 	.instance_size = sizeof(struct keraunos_device),
@@ -860,4 +874,5 @@ struct tenstorrent_device_class keraunos_class = {
 	.kla_read = keraunos_kla_read,
 	.kla_write = keraunos_kla_write,
 	.stage_bundle = keraunos_stage_bundle,
+	.irq_vectors = keraunos_irq_vectors,
 };
