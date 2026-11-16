@@ -623,17 +623,28 @@ static void keraunos_save_reset_state(struct tenstorrent_device *tt_dev)
 {
 }
 
+// How long to wait for config space to answer after an FLR. The function does
+// not answer until the SMC firmware has handled the FLR interrupt and written
+// app_flr_pf_done; on emulation that takes several seconds of wall time. 60 s
+// is the limit the PCI core uses for devices to become ready after a reset
+// (PCIE_RESET_READY_POLL_MS, which is not exported to modules).
+#define KERAUNOS_RESET_READY_MS 60000
+
 // Poll config space until the function answers again after a reset. A read of
 // all-ones means no completion (the function is not accessible), not data.
 static bool keraunos_wait_config_ready(struct pci_dev *pdev, unsigned int timeout_ms)
 {
-	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
+	unsigned long start = jiffies;
+	unsigned long end = start + msecs_to_jiffies(timeout_ms);
 	u32 id;
 
 	do {
 		if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) == PCIBIOS_SUCCESSFUL &&
-		    id != 0xffffffff && (id & 0xffff) == PCI_VENDOR_ID_TENSTORRENT)
+		    id != 0xffffffff && (id & 0xffff) == PCI_VENDOR_ID_TENSTORRENT) {
+			dev_info(&pdev->dev, "Keraunos: config space ready after %u ms\n",
+				 jiffies_to_msecs(jiffies - start));
 			return true;
+		}
 		msleep(10);
 	} while (time_before(jiffies, end));
 
@@ -677,7 +688,7 @@ static void keraunos_restore_reset_state(struct tenstorrent_device *tt_dev)
 	kd->reset_restore_failed = true;
 	dev_info(&pdev->dev, "Keraunos restore: pci_restore_state done, checking function\n");
 
-	if (!keraunos_wait_config_ready(pdev, 1000))
+	if (!keraunos_wait_config_ready(pdev, KERAUNOS_RESET_READY_MS))
 		return;
 
 	keraunos_log_cfg(pdev, "restore");
@@ -744,7 +755,7 @@ static bool keraunos_reset(struct tenstorrent_device *tt_dev, u32 reset_flag)
 	}
 	dev_info(&pdev->dev, "Keraunos: FLR complete\n");
 
-	if (!keraunos_wait_config_ready(pdev, 1000))
+	if (!keraunos_wait_config_ready(pdev, KERAUNOS_RESET_READY_MS))
 		return false;
 	keraunos_log_cfg(pdev, "post-FLR");
 
