@@ -107,6 +107,7 @@ struct tenstorrent_device {
 };
 
 struct tlb_descriptor;
+struct io_uring_cmd;
 
 struct tenstorrent_device_class {
 	const char *name;
@@ -147,6 +148,23 @@ struct tenstorrent_device_class {
 	void (*interrupt)(struct tenstorrent_device *ttdev, unsigned int vector);
 	// Most interrupt vectors to ask for; 0 means one. Fewer may be granted.
 	unsigned int max_msi_vectors;
+	// Optional. Queue a TENSTORRENT_URING_CMD_DMA_WRITE. Called with
+	// reset_rwsem held shared on a current fd. Returns -EIOCBQUEUED once the
+	// request is queued, or an errno for its CQE.
+	int (*dma_write)(struct chardev_private *priv, struct io_uring_cmd *cmd,
+			 const struct tenstorrent_dma_write *args);
+	// Optional. TENSTORRENT_IOCTL_SET_DMA_WINDOWS: replace the device's DMA
+	// windows. Called with reset_rwsem held shared on a current fd.
+	long (*dma_set_windows)(struct chardev_private *priv,
+				const struct tenstorrent_set_dma_windows_in *in,
+				struct tenstorrent_set_dma_windows_out *out);
+	// Optional. An fd is closing: give back the DMA windows if it set them.
+	// Called without reset_rwsem; may sleep until DMA is idle.
+	void (*dma_release)(struct chardev_private *priv);
+	// Optional. Stop DMA and fail every queued request with -ENODEV, before
+	// a reset, suspend or removal. Called with reset_rwsem held for write;
+	// reachable says whether the hardware may be touched.
+	void (*dma_quiesce)(struct tenstorrent_device *ttdev, bool reachable);
 	// Reset-safe scalar NOC transfers. width is one of 1, 2, 4, 8.
 	// Return 0 on success or a negative errno.
 	int (*noc_read)(struct tenstorrent_device *ttdev, u32 x, u32 y, u64 addr, void *value, u32 width, int noc);
