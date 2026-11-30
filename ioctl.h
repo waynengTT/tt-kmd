@@ -31,6 +31,7 @@
 #define TENSTORRENT_IOCTL_SMC_MSG		_IO(TENSTORRENT_IOCTL_MAGIC, 17)
 #define TENSTORRENT_IOCTL_NOC_READ		_IO(TENSTORRENT_IOCTL_MAGIC, 18)
 #define TENSTORRENT_IOCTL_NOC_WRITE		_IO(TENSTORRENT_IOCTL_MAGIC, 19)
+#define TENSTORRENT_IOCTL_SET_DMA_WINDOWS	_IO(TENSTORRENT_IOCTL_MAGIC, 20)
 
 // For tenstorrent_mapping.mapping_id. These are not array indices.
 #define TENSTORRENT_MAPPING_UNUSED		0
@@ -571,6 +572,134 @@ struct tenstorrent_noc_io {
 	__u8 reserved0[2];
 	__u64 addr;
 	__u64 value;
+};
+
+/**
+ * TENSTORRENT_URING_CMD_DMA_WRITE - Host-to-device DMA (Blackhole)
+ *
+ * An io_uring command, not an ioctl: submit an IORING_OP_URING_CMD SQE on a
+ * device fd with cmd_op set to TENSTORRENT_URING_CMD_DMA_WRITE and a
+ * struct tenstorrent_dma_write in the SQE's command area. A plain 64-byte SQE
+ * has room for it. Needs Linux 6.6 or newer.
+ *
+ * The driver owns HDMA read channel 1 and runs one FIFO per chip, shared by
+ * every fd and run strictly in submission order. Each SQE becomes one engine
+ * chain with one element per descriptor. The driver never splits, merges or
+ * reorders descriptors: a request it can't run as given is rejected.
+ *
+ * Each SQE gets one CQE. res is 0 once the engine has issued every write in
+ * the chain, which is the same guarantee user-space DMA gave. Otherwise res is:
+ *
+ * - -EINVAL: flags or a reserved field is not zero; count is outside
+ *   1..TENSTORRENT_DMA_MAX_DESCS; the chip holds no DMA windows; a descriptor
+ *   has a size of 0 or crosses a window-size boundary on the device; the
+ *   descriptors touch more regions than the chip holds windows; or a source
+ *   is not inside one of the calling fd's PIN_PAGES ranges or
+ *   ALLOCATE_DMA_BUF buffers.
+ * - -EFAULT: the descriptor array can't be read.
+ * - -EOPNOTSUPP: DMA can't run on this chip, because the kernel is older than
+ *   6.6, the device is not a Blackhole, or its firmware does not leave HDMA
+ *   channel 1 to the host. Also while DMA is off: after a reset until the
+ *   device is initialized again, or after a channel that wouldn't stop.
+ * - -ENODEV: the fd is stale (the device was reset or removed), or a reset or
+ *   removal failed this request while it was queued or running.
+ * - -ETIMEDOUT or -EIO: the chain timed out (after 2 s plus 1 ms per MiB) or
+ *   the engine aborted it. The driver resets the channel and carries on with
+ *   the next request. If the channel won't stop, DMA stays off until the
+ *   device is reset, and the fd keeps the request counted as in flight.
+ *
+ * A region is a NOC endpoint (x, y, noc) plus a device address range one
+ * window in size, aligned to that size. TENSTORRENT_IOCTL_SET_DMA_WINDOWS
+ * sets how many windows the chip holds for DMA and their size; the driver
+ * binds one to each region a request touches. Until that ioctl has taken
+ * windows, every request fails. Destinations are not otherwise checked, as
+ * with TLB windows, so the source check keeps the engine from reading memory
+ * the fd doesn't own; it doesn't isolate fds from each other's device writes.
+ *
+ * The descriptor array must stay valid until the CQE. A pinned range can't be
+ * unpinned while the fd that pinned it has DMA queued or running: UNPIN_PAGES
+ * fails with -EBUSY. Closing the fd lets queued requests finish, as io_uring
+ * holds the file until they complete.
+ */
+#define TENSTORRENT_URING_CMD_DMA_WRITE	_IO(TENSTORRENT_IOCTL_MAGIC, 32)
+
+#define TENSTORRENT_DMA_MAX_WINDOWS	16
+#define TENSTORRENT_DMA_MAX_DESCS	1024
+
+/**
+ * struct tenstorrent_dma_desc - one contiguous host-to-device copy
+ * @src: Source IOVA (or physical address without an IOMMU), as PIN_PAGES or
+ *       ALLOCATE_DMA_BUF returned it, plus an offset.
+ * @addr: Destination address at the NOC endpoint.
+ * @size: Bytes to copy, not 0. [addr, addr + size) must not cross a boundary
+ *        of the chip's DMA window size.
+ * @x: Destination X coordinate.
+ * @y: Destination Y coordinate.
+ * @noc: NOC to use.
+ * @reserved: Must be 0.
+ */
+struct tenstorrent_dma_desc {
+	__u64 src;
+	__u64 addr;
+	__u32 size;
+	__u16 x;
+	__u16 y;
+	__u8 noc;
+	__u8 reserved[7];
+};
+
+/**
+ * struct tenstorrent_dma_write - TENSTORRENT_URING_CMD_DMA_WRITE payload
+ * @descs: User pointer to an array of struct tenstorrent_dma_desc.
+ * @count: Number of descriptors, 1..TENSTORRENT_DMA_MAX_DESCS.
+ * @flags: Must be 0.
+ */
+struct tenstorrent_dma_write {
+	__u64 descs;
+	__u32 count;
+	__u32 flags;
+};
+
+/**
+ * TENSTORRENT_IOCTL_SET_DMA_WINDOWS - Set the chip's DMA windows (Blackhole)
+ *
+ * TENSTORRENT_URING_CMD_DMA_WRITE sends data through TLB windows the driver
+ * holds for DMA. This ioctl says how many and of what size, as a performance
+ * hint: more windows let one request touch more regions, larger windows make
+ * a region cover more of the device.
+ *
+ * The windows come from the pool ALLOCATE_TLB uses. If it is short, fewer are
+ * granted and out.count says how many. A chip has one set, shared by every
+ * fd, and each call replaces it: the last caller wins. count 0 gives the
+ * windows back.
+ *
+ * The set can change only while no DMA request is queued or running on the
+ * chip. It is given back when the fd that last set it is closed; if requests
+ * are still queued then, they finish first and new ones fail meanwhile.
+ *
+ * Errors:
+ * - -EINVAL: flags is not zero, count is more than
+ *   TENSTORRENT_DMA_MAX_WINDOWS, or count is not zero and size is not a TLB
+ *   window size.
+ * - -EBUSY: a DMA request is queued or running on the chip.
+ * - -EOPNOTSUPP: DMA can't run on this chip, or is off (see
+ *   TENSTORRENT_URING_CMD_DMA_WRITE).
+ */
+struct tenstorrent_set_dma_windows_in {
+	__u64 size;	/* Window size in bytes: 2 MiB or 4 GiB */
+	__u32 count;	/* Windows wanted, 0..TENSTORRENT_DMA_MAX_WINDOWS */
+	__u32 flags;	/* Must be 0 */
+};
+
+struct tenstorrent_set_dma_windows_out {
+	__u64 size;	/* Window size of the set */
+	__u32 count;	/* Windows granted */
+	__u32 reserved;
+};
+
+struct tenstorrent_set_dma_windows {
+	struct tenstorrent_set_dma_windows_in in;
+	struct tenstorrent_set_dma_windows_out out;
 };
 
 #endif

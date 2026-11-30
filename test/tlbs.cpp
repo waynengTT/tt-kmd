@@ -291,7 +291,8 @@ void VerifyBadConfRejectedWormhole(const EnumeratedDevice &dev)
 }
 
 // Blackhole has 202x 2M and up to 8x 4G windows. On an unused device, all 2M
-// windows except the last should be available for allocation. The number of 4G
+// windows except the last 2 should be available for allocation: the kernel
+// keeps the last for itself and the one below it for the DMA list. The number of 4G
 // windows depends on BAR4 size.
 void VerifyTlbQuantitiesBlackhole(const EnumeratedDevice &dev)
 {
@@ -299,7 +300,7 @@ void VerifyTlbQuantitiesBlackhole(const EnumeratedDevice &dev)
     std::vector<uint32_t> ids;
     size_t num_4g_windows = blackhole_get_num_4g_windows(dev);
 
-    for (size_t i = 0; i < 201; ++i) {
+    for (size_t i = 0; i < 200; ++i) {
         struct tenstorrent_allocate_tlb tlb{};
         tlb.in.size = TWO_MEG;
 
@@ -309,7 +310,7 @@ void VerifyTlbQuantitiesBlackhole(const EnumeratedDevice &dev)
         ids.push_back(tlb.out.id);
     }
 
-    // The last 2M window should be off-limits to userspace.
+    // The last 2 2M windows should be off-limits to userspace.
     {
         struct tenstorrent_allocate_tlb tlb{};
         tlb.in.size = TWO_MEG;
@@ -456,7 +457,8 @@ void VerifyManyWindowsBlackhole(const EnumeratedDevice &dev)
     DevFd dev_fd(dev.path);
     int fd = dev_fd.get();
 
-    for (size_t i = 0; i < 200; ++i) {
+    // Every 2M window user space can get: 199 readers and the writer below.
+    for (size_t i = 0; i < 199; ++i) {
         windows.push_back(std::make_unique<TlbWindow2M>(fd, x, y, addr));
     }
 
